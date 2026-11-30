@@ -1,10 +1,25 @@
+#if !defined(__APPLE__) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L
+#endif
+#include <ctype.h>
+#include <math.h>
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
+#if !defined(WIN32) && !defined(_WIN32)
+#include <unistd.h>
+#endif
+#ifdef __APPLE__
+#include <sys/types.h>
+#include <sys/sysctl.h>
+#endif
 #include "mgpriv.h"
 #include "gfa-priv.h"
 #include "sys.h"
 #include "ketopt.h"
+#include "kd_mg_io.h"
+
+#define KD_MINIGRAPH_VERSION "0.1.0rc1"
 
 #ifdef __linux__
 #include <sys/resource.h>
@@ -48,7 +63,10 @@ static ko_longopt_t long_options[] = {
 	{ "write-mz",     ko_no_argument,       326 },
 	{ "call",         ko_no_argument,       327 },
 	{ "cap-calloc",   ko_required_argument, 328 },
+	{ "cap-kalloc",   ko_required_argument, 328 },
 	{ "gdp-max-ed",   ko_required_argument, 329 },
+	{ "memory-budget", ko_required_argument, 330 },
+	{ "doctor",       ko_no_argument,       331 },
 	{ "no-kalloc",    ko_no_argument,       401 },
 	{ "dbg-qname",    ko_no_argument,       402 },
 	{ "dbg-lchain",   ko_no_argument,       403 },
@@ -78,6 +96,109 @@ static inline int64_t mm_parse_num(const char *str)
 	return mm_parse_num2(str, 0);
 }
 
+static int kd_mg_parse_mem_budget(const char *str, uint64_t *out_bytes)
+{
+	double val, mult = 1.0, total;
+	char *p = 0;
+	if (!str || !*str) return -1;
+	val = strtod(str, &p);
+	if (p == str || !(val > 0.0) || !isfinite(val)) return -1;
+	while (*p && isspace((unsigned char)*p)) ++p;
+	if (*p != '\0') {
+		char u = (char)toupper((unsigned char)*p);
+		if (u == 'B' && p[1] == '\0') {
+			mult = 1.0;
+			++p;
+		} else {
+			if (u == 'K') mult = 1024.0;
+			else if (u == 'M') mult = 1024.0 * 1024.0;
+			else if (u == 'G') mult = 1024.0 * 1024.0 * 1024.0;
+			else if (u == 'T') mult = 1024.0 * 1024.0 * 1024.0 * 1024.0;
+			else return -1;
+			++p;
+			if (*p == 'i' || *p == 'I') ++p;
+			if (*p == 'b' || *p == 'B') ++p;
+		}
+		if (*p != '\0') return -1;
+	}
+	total = val * mult;
+	if (!isfinite(total) || total < 1.0 || total > 1.8e19) return -1;
+	*out_bytes = (uint64_t)(total + 0.5);
+	return 0;
+}
+
+static void kd_mg_apply_mem_budget(uint64_t budget_bytes, int *n_threads, mg_mapopt_t *opt,
+								   int user_set_t, int user_set_K, int user_set_cap_kalloc)
+{
+	int eff_threads;
+	int64_t qry_bases, cap_ka;
+	if (!user_set_t) {
+		int max_t = (int)(budget_bytes / (128ULL << 20));
+		if (max_t < 1) max_t = 1;
+		if (max_t < *n_threads) *n_threads = max_t;
+	}
+	eff_threads = *n_threads > 1 ? *n_threads : 1;
+
+	qry_bases = (int64_t)((double)budget_bytes * 0.25 / 8.0);
+	if (qry_bases < 1000000LL) qry_bases = 1000000LL;
+	if (qry_bases > opt->mini_batch_size) qry_bases = opt->mini_batch_size;
+	if (!user_set_K) opt->mini_batch_size = qry_bases;
+
+	cap_ka = (int64_t)((double)budget_bytes * 0.25 / (double)eff_threads);
+	if (cap_ka < 8388608LL) cap_ka = 8388608LL;
+	if (cap_ka > opt->cap_kalloc) cap_ka = opt->cap_kalloc;
+	if (!user_set_cap_kalloc) opt->cap_kalloc = cap_ka;
+
+	if (mg_verbose >= 2) {
+		fprintf(stderr,
+			"[M::kd_minigraph_budget] advisory budget=%.1f MiB: -t %d%s, -K %lld%s, cap_kalloc=%lld%s\n",
+			(double)budget_bytes / (1024.0 * 1024.0),
+			eff_threads, user_set_t ? " (user)" : "",
+			(long long)opt->mini_batch_size, user_set_K ? " (user)" : "",
+			(long long)opt->cap_kalloc, user_set_cap_kalloc ? " (user)" : "");
+	}
+}
+
+static void kd_mg_print_doctor(void)
+{
+	long ncpu = 1;
+	uint64_t ram_bytes = 0;
+#if !defined(WIN32) && !defined(_WIN32)
+	long c = sysconf(_SC_NPROCESSORS_ONLN);
+	if (c > 0) ncpu = c;
+#endif
+#ifdef __APPLE__
+	{
+		size_t sz = sizeof(ram_bytes);
+		if (sysctlbyname("hw.memsize", &ram_bytes, &sz, NULL, 0) != 0) ram_bytes = 0;
+	}
+#elif defined(__linux__)
+	{
+		long pages = sysconf(_SC_PHYS_PAGES);
+		long pgsz = sysconf(_SC_PAGE_SIZE);
+		if (pages > 0 && pgsz > 0) ram_bytes = (uint64_t)pages * (uint64_t)pgsz;
+	}
+#endif
+	printf("tool: kd-minigraph\n");
+	printf("codename: GreyhoundPG\n");
+	printf("version: %s\n", KD_MINIGRAPH_VERSION);
+	printf("upstream: lh3/minigraph %s\n", MG_VERSION);
+#if defined(__aarch64__) || defined(__arm64__)
+	printf("arch: aarch64\n");
+	printf("simd: arm64-neon\n");
+#elif defined(__x86_64__) || defined(_M_X64)
+	printf("arch: x86_64\n");
+	printf("simd: x86_64-sse4.1\n");
+#else
+	printf("arch: portable\n");
+	printf("simd: scalar\n");
+#endif
+	printf("libdeflate_compiled: %s\n", kd_mg_io_has_libdeflate() ? "yes" : "no");
+	printf("force_zlib_env: %s\n", kd_mg_io_force_zlib() ? "yes" : "no");
+	printf("cpu_cores: %ld\n", ncpu);
+	printf("total_ram_mib: %.1f\n", (double)ram_bytes / (1024.0 * 1024.0));
+}
+
 static inline void yes_or_no(uint64_t *flag_, uint64_t f, int long_idx, const char *arg, int yes_to_set)
 {
 	uint64_t flag = *flag_;
@@ -101,10 +222,14 @@ int main(int argc, char *argv[])
 	mg_idxopt_t ipt;
 	mg_ggopt_t gpt;
 	int i, c, ret, n_threads = 4;
+	int user_set_t = 0, user_set_K = 0, user_set_cap_kalloc = 0;
+	uint64_t mem_budget_bytes = 0;
+	const char *mem_budget_str = 0;
 	char *s;
 	FILE *fp_help = stderr;
 	gfa_t *g;
 
+	setvbuf(stdout, NULL, _IOFBF, 1 << 20);
 	mg_verbose = 3;
 	liftrlimit();
 	mg_realtime0 = realtime();
@@ -129,11 +254,11 @@ int main(int argc, char *argv[])
 	while ((c = ketopt(&o, argc, argv, 1, opt_str, long_options)) >= 0) {
 		if (c == 'w') ipt.w = atoi(o.arg);
 		else if (c == 'k') ipt.k = atoi(o.arg);
-		else if (c == 't') n_threads = atoi(o.arg);
+		else if (c == 't') n_threads = atoi(o.arg), user_set_t = 1;
 		else if (c == 'f') opt.occ_max1_frac = atof(o.arg);
 		else if (c == 'g') opt.max_gap = mm_parse_num(o.arg);
 		else if (c == 'F') opt.max_frag_len = mm_parse_num(o.arg);
-		else if (c == 'K') opt.mini_batch_size = mm_parse_num(o.arg);
+		else if (c == 'K') opt.mini_batch_size = mm_parse_num(o.arg), user_set_K = 1;
 		else if (c == 'p') opt.pri_ratio = atof(o.arg);
 		else if (c == 'N') opt.best_n = mm_parse_num(o.arg);
 		else if (c == 'P') opt.flag |= MG_M_ALL_CHAINS;
@@ -164,8 +289,13 @@ int main(int argc, char *argv[])
 		else if (c == 324) opt.rmq_size_cap = mm_parse_num(o.arg); // --max-rmq-size
 		else if (c == 326) opt.flag |= MG_M_WRITE_MZ | MG_M_WRITE_LCHAIN; // --write-mz
 		else if (c == 327) gpt.flag |= MG_G_CALL, opt.flag |= MG_M_SKIP_GCHECK; // --call
-		else if (c == 328) opt.cap_kalloc = mm_parse_num(o.arg); // --cap-kalloc
+		else if (c == 328) opt.cap_kalloc = mm_parse_num(o.arg), user_set_cap_kalloc = 1; // --cap-calloc / --cap-kalloc
 		else if (c == 329) opt.gdp_max_ed = mm_parse_num(o.arg); // --gdp-max-ed
+		else if (c == 330) mem_budget_str = o.arg; // --memory-budget
+		else if (c == 331) { // --doctor
+			kd_mg_print_doctor();
+			return 0;
+		}
 		else if (c == 401) mg_dbg_flag |= MG_DBG_NO_KALLOC;   // --no-kalloc
 		else if (c == 402) mg_dbg_flag |= MG_DBG_QNAME;       // --dbg-qname
 		else if (c == 403) mg_dbg_flag |= MG_DBG_LCHAIN;      // --dbg-lchain
@@ -216,17 +346,33 @@ int main(int argc, char *argv[])
 		} else if (c == 325) { // --inv
 			yes_or_no(&gpt.flag, MG_G_NO_INV, o.longidx, o.arg, 0);
 		} else if (c == 300) { // --version
+#ifdef KD_MINIGRAPH_BIN
+			printf("kd-minigraph %s (minigraph %s)\n", KD_MINIGRAPH_VERSION, MG_VERSION);
+#else
 			puts(MG_VERSION);
+#endif
 			return 0;
 		}
 	}
+	if (mem_budget_str) {
+		if (kd_mg_parse_mem_budget(mem_budget_str, &mem_budget_bytes) != 0) {
+			fprintf(stderr, "[ERROR] invalid --memory-budget value '%s'\n", mem_budget_str);
+			return 1;
+		}
+		kd_mg_apply_mem_budget(mem_budget_bytes, &n_threads, &opt, user_set_t, user_set_K, user_set_cap_kalloc);
+	}
+	kd_mg_io_set_config(n_threads, mem_budget_bytes);
 	if (mg_opt_check(&ipt, &opt, &gpt) < 0)
 		return 1;
 	if (gpt.algo == MG_G_GGSIMPLE && !(opt.flag&MG_M_CIGAR))
 		fprintf(stderr, "[WARNING]\033[1;31m it is recommended to add -c for graph generation\033[0m\n");
 
 	if (argc == o.ind || fp_help == stdout) {
+#ifdef KD_MINIGRAPH_BIN
+		fprintf(fp_help, "Usage: kd-minigraph [options] <target.gfa> <query.fa> [...]\n");
+#else
 		fprintf(fp_help, "Usage: minigraph [options] <target.gfa> <query.fa> [...]\n");
+#endif
 		fprintf(fp_help, "Options:\n");
 		fprintf(fp_help, "  Indexing:\n");
 		fprintf(fp_help, "    -k INT       k-mer size (no larger than 28) [%d]\n", ipt.k);
@@ -255,6 +401,8 @@ int main(int argc, char *argv[])
 		fprintf(fp_help, "    -t INT       number of threads [%d]\n", n_threads);
 		fprintf(fp_help, "    -o FILE      output mappings to FILE [stdout]\n");
 		fprintf(fp_help, "    -K NUM       minibatch size for mapping [500M]\n");
+		fprintf(fp_help, "    --memory-budget SIZE  advisory RAM budget (e.g. 256M, 4G) bounding -K, -t, and kalloc\n");
+		fprintf(fp_help, "    --doctor     print build, SIMD, libdeflate, and host diagnostics and exit\n");
 		fprintf(fp_help, "    -S           output linear chains in * sName sLen nMz div sStart sEnd qStart qEnd\n");
 		fprintf(fp_help, "    --vc         output in the vertex coordinate\n");
 		fprintf(fp_help, "  Preset:\n");
@@ -291,7 +439,11 @@ int main(int argc, char *argv[])
 	}
 
 	if (mg_verbose >= 3) {
+#ifdef KD_MINIGRAPH_BIN
+		fprintf(stderr, "[M::%s] Version: kd-minigraph %s (minigraph %s)\n", __func__, KD_MINIGRAPH_VERSION, MG_VERSION);
+#else
 		fprintf(stderr, "[M::%s] Version: %s\n", __func__, MG_VERSION);
+#endif
 		fprintf(stderr, "[M::%s] CMD:", __func__);
 		for (i = 0; i < argc; ++i)
 			fprintf(stderr, " %s", argv[i]);

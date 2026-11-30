@@ -183,10 +183,27 @@ int mg_gfa_overlap(const gfa_t *g)
 	return 0;
 }
 
+typedef struct {
+	const gfa_t *g;
+	int32_t start;
+	int w, k;
+	mg128_v *vecs;
+} mg_sketch_batch_t;
+
+static void worker_sketch_batch(void *data, long idx, int tid)
+{
+	mg_sketch_batch_t *b = (mg_sketch_batch_t*)data;
+	int32_t seg_id = b->start + (int32_t)idx;
+	const gfa_seg_t *s = &b->g->seg[seg_id];
+	(void)tid;
+	b->vecs[idx].n = 0;
+	if (s->len > 0 && s->seq)
+		mg_sketch(0, s->seq, s->len, b->w, b->k, (uint32_t)seg_id, &b->vecs[idx]);
+}
+
 mg_idx_t *mg_index_core(gfa_t *g, int k, int w, int b, int n_threads)
 {
 	mg_idx_t *gi;
-	mg128_v a = {0,0,0};
 	int i;
 
 	if (mg_gfa_overlap(g)) {
@@ -197,13 +214,51 @@ mg_idx_t *mg_index_core(gfa_t *g, int k, int w, int b, int n_threads)
 	gi = mg_idx_init(k, w, b);
 	gi->g = g;
 
-	for (i = 0; i < g->n_seg; ++i) {
-		gfa_seg_t *s = &g->seg[i];
-		a.n = 0;
-		mg_sketch(0, s->seq, s->len, w, k, i, &a); // TODO: this can be parallelized
-		mg_idx_add(gi, a.n, a.a);
+	if (n_threads > 1 && g->n_seg > 1) {
+		int32_t batch_cap = n_threads * 8;
+		mg128_v *vecs;
+		if (batch_cap < 32) batch_cap = 32;
+		if (batch_cap > 256) batch_cap = 256;
+		vecs = (mg128_v*)calloc((size_t)batch_cap, sizeof(mg128_v));
+		i = 0;
+		while (i < (int)g->n_seg) {
+			int32_t n_batch = 0;
+			int64_t batch_bases = 0;
+			mg_sketch_batch_t job;
+			while (i + n_batch < (int)g->n_seg && n_batch < batch_cap) {
+				batch_bases += g->seg[i + n_batch].len;
+				++n_batch;
+				if (batch_bases >= 64000000LL) break;
+			}
+			job.g = g;
+			job.start = i;
+			job.w = w;
+			job.k = k;
+			job.vecs = vecs;
+			if (n_batch > 1) {
+				int nt = n_threads < n_batch ? n_threads : n_batch;
+				kt_for(nt, worker_sketch_batch, &job, n_batch);
+			} else {
+				worker_sketch_batch(&job, 0, 0);
+			}
+			for (int32_t j = 0; j < n_batch; ++j)
+				mg_idx_add(gi, (int)vecs[j].n, vecs[j].a);
+			i += n_batch;
+		}
+		for (int32_t j = 0; j < batch_cap; ++j)
+			free(vecs[j].a);
+		free(vecs);
+	} else {
+		mg128_v a = {0,0,0};
+		for (i = 0; i < (int)g->n_seg; ++i) {
+			gfa_seg_t *s = &g->seg[i];
+			a.n = 0;
+			if (s->len > 0 && s->seq)
+				mg_sketch(0, s->seq, s->len, w, k, i, &a);
+			mg_idx_add(gi, a.n, a.a);
+		}
+		free(a.a);
 	}
-	free(a.a);
 	kt_for(n_threads, worker_post, gi, 1<<gi->b);
 	return gi;
 }

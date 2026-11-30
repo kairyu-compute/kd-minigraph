@@ -1,4 +1,3 @@
-#include <zlib.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <assert.h>
@@ -6,12 +5,13 @@
 #include "bseq.h"
 #include "kvec-km.h"
 #include "kseq.h"
-KSEQ_INIT(gzFile, gzread)
+#include "kd_mg_io.h"
+KSEQ_INIT(kd_mg_gz_t*, kd_mg_io_read)
 
 #define CHECK_PAIR_THRES 1000000
 
 struct mg_bseq_file_s {
-	gzFile fp;
+	kd_mg_gz_t *fp;
 	kseq_t *ks;
 	mg_bseq1_t s;
 };
@@ -19,8 +19,8 @@ struct mg_bseq_file_s {
 mg_bseq_file_t *mg_bseq_open(const char *fn)
 {
 	mg_bseq_file_t *fp;
-	gzFile f;
-	f = fn && strcmp(fn, "-")? gzopen(fn, "r") : gzdopen(0, "r");
+	kd_mg_gz_t *f;
+	f = kd_mg_io_open(fn);
 	if (f == 0) return 0;
 	fp = (mg_bseq_file_t*)calloc(1, sizeof(mg_bseq_file_t));
 	fp->fp = f;
@@ -31,7 +31,7 @@ mg_bseq_file_t *mg_bseq_open(const char *fn)
 void mg_bseq_close(mg_bseq_file_t *fp)
 {
 	kseq_destroy(fp->ks);
-	gzclose(fp->fp);
+	kd_mg_io_close(fp->fp);
 	free(fp);
 }
 

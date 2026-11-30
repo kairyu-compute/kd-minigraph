@@ -1,13 +1,13 @@
-#include <zlib.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <ctype.h>
 #include <string.h>
 #include "kstring.h"
 #include "gfa-priv.h"
+#include "kd_mg_io.h"
 
 #include "kseq.h"
-KSTREAM_INIT(gzFile, gzread, 65536)
+KSTREAM_INIT(kd_mg_gz_t*, kd_mg_io_read, 262144)
 
 /***********
  * Tag I/O *
@@ -293,7 +293,7 @@ static void gfa_update_fa_seq(gfa_t *g, gfa_seg_t *seg, int32_t l_seq, const cha
 
 gfa_t *gfa_read(const char *fn)
 {
-	gzFile fp;
+	kd_mg_gz_t *fp;
 	gfa_t *g;
 	kstring_t s = {0,0,0}, fa_seq = {0,0,0};
 	kstream_t *ks;
@@ -301,7 +301,7 @@ gfa_t *gfa_read(const char *fn)
 	gfa_seg_t *fa_seg = 0;
 	uint64_t lineno = 0;
 
-	fp = fn && strcmp(fn, "-")? gzopen(fn, "r") : gzdopen(0, "r");
+	fp = kd_mg_io_open(fn);
 	if (fp == 0) return 0;
 	ks = ks_init(fp);
 	g = gfa_init();
@@ -332,7 +332,7 @@ gfa_t *gfa_read(const char *fn)
 	free(s.s);
 	gfa_finalize(g);
 	ks_destroy(ks);
-	gzclose(fp);
+	kd_mg_io_close(fp);
 	return g;
 }
 

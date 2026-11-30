@@ -2,6 +2,9 @@
 #include <assert.h>
 #include <stdlib.h>
 #include <stdio.h>
+#if defined(__ARM_NEON) || defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 #include "miniwfa.h"
 #include "kalloc.h"
 
@@ -199,30 +202,50 @@ static void wf_pad_str(void *km, int32_t tl, const char *ts, int32_t ql, const c
 			else if (c2 < 0) c2 = i;
 		}
 	if (c1 < 0 || c2 < 0) return; // The two strings use >=255 characters. Unlikely for bio strings.
-	s1 = Kmalloc(km, char, tl + ql + 16); // the two strings are allocated together
-	s2 = s1 + tl + 8;
+	s1 = Kmalloc(km, char, tl + ql + 32); // allocated together with 16-byte SIMD sentinels
+	s2 = s1 + tl + 16;
 	memcpy(s1, ts, tl);
-	for (i = tl; i < tl + 8; ++i) s1[i] = c1; // pad with c1
+	for (i = tl; i < tl + 16; ++i) s1[i] = c1; // pad with c1
 	memcpy(s2, qs, ql);
-	for (i = ql; i < ql + 8; ++i) s2[i] = c2; // pad with c2
+	for (i = ql; i < ql + 16; ++i) s2[i] = c2; // pad with c2
 	*pts = s1, *pqs = s2;
 }
 
 // Extend a diagonal along exact matches.
 static inline int32_t wf_extend1_padded(const char *ts, const char *qs, int32_t k, int32_t d)
 {
-	uint64_t cmp = 0;
 	const char *ts_ = ts + 1;
 	const char *qs_ = qs + d + 1;
+#if defined(__ARM_NEON) || defined(__aarch64__)
 	while (1) {
-		uint64_t x = *(uint64_t*)(ts_ + k); // warning: unaligned memory access
-		uint64_t y = *(uint64_t*)(qs_ + k);
+		uint8x16_t vx = vld1q_u8((const uint8_t*)(ts_ + k));
+		uint8x16_t vy = vld1q_u8((const uint8_t*)(qs_ + k));
+		uint64x2_t diff = vreinterpretq_u64_u8(veorq_u8(vx, vy));
+		uint64_t lo = vgetq_lane_u64(diff, 0);
+		uint64_t hi = vgetq_lane_u64(diff, 1);
+		if ((lo | hi) == 0) {
+			k += 16;
+		} else if (lo != 0) {
+			k += __builtin_ctzll(lo) >> 3;
+			return k;
+		} else {
+			k += 8 + (__builtin_ctzll(hi) >> 3);
+			return k;
+		}
+	}
+#else
+	uint64_t cmp = 0;
+	while (1) {
+		uint64_t x, y;
+		memcpy(&x, ts_ + k, sizeof(x));
+		memcpy(&y, qs_ + k, sizeof(y));
 		cmp = x ^ y;
 		if (cmp == 0) k += 8;
 		else break;
 	}
-	k += __builtin_ctzl(cmp) >> 3;
+	k += __builtin_ctzll(cmp) >> 3;
 	return k;
+#endif
 }
 
 /*
@@ -262,9 +285,27 @@ static void wf_next_score(int32_t lo, int32_t hi, int32_t *H, int32_t *E1, int32
 						  const int32_t *pHx, const int32_t *pHo1, const int32_t *pHo2,
 						  const int32_t *pE1, const int32_t *pF1, const int32_t *pE2, const int32_t *pF2)
 {
-	int32_t d;
+	int32_t d = lo;
+#if defined(__ARM_NEON) || defined(__aarch64__)
+	int32x4_t v_one = vdupq_n_s32(1);
+	for (; d + 3 <= hi; d += 4) {
+		int32x4_t e1 = vmaxq_s32(vld1q_s32(pHo1 + d - 1), vld1q_s32(pE1 + d - 1));
+		int32x4_t e2 = vmaxq_s32(vld1q_s32(pHo2 + d - 1), vld1q_s32(pE2 + d - 1));
+		int32x4_t e = vmaxq_s32(e1, e2);
+		int32x4_t f1 = vaddq_s32(vmaxq_s32(vld1q_s32(pHo1 + d + 1), vld1q_s32(pF1 + d + 1)), v_one);
+		int32x4_t f2 = vaddq_s32(vmaxq_s32(vld1q_s32(pHo2 + d + 1), vld1q_s32(pF2 + d + 1)), v_one);
+		int32x4_t f = vmaxq_s32(f1, f2);
+		int32x4_t h = vmaxq_s32(e, f);
+		int32x4_t hx1 = vaddq_s32(vld1q_s32(pHx + d), v_one);
+		vst1q_s32(E1 + d, e1);
+		vst1q_s32(E2 + d, e2);
+		vst1q_s32(F1 + d, f1);
+		vst1q_s32(F2 + d, f2);
+		vst1q_s32(H + d, vmaxq_s32(hx1, h));
+	}
+#endif
 	PRAGMA_LOOP_VECTORIZE
-	for (d = lo; d <= hi; ++d) {
+	for (; d <= hi; ++d) {
 		int32_t h, f, e;
 		E1[d] = wf_max(pHo1[d-1], pE1[d-1]);
 		E2[d] = wf_max(pHo2[d-1], pE2[d-1]);
@@ -274,7 +315,6 @@ static void wf_next_score(int32_t lo, int32_t hi, int32_t *H, int32_t *E1, int32
 		f = wf_max(F1[d], F2[d]);
 		h = wf_max(e, f);
 		H[d] = wf_max(pHx[d] + 1, h);
-		// if (H[d] >= -1) fprintf(stderr, "s=%d, d=%d, k=%d, (%d,%d)\n", wf->s, d, H[d], E1[d], F1[d]);
 	}
 }
 
@@ -282,9 +322,58 @@ static void wf_next_tb(int32_t lo, int32_t hi, int32_t *H, int32_t *E1, int32_t 
 					   const int32_t *pHx, const int32_t *pHo1, const int32_t *pHo2,
 					   const int32_t *pE1, const int32_t *pF1, const int32_t *pE2, const int32_t *pF2)
 {
-	int32_t d;
+	int32_t d = lo;
+#if defined(__ARM_NEON) || defined(__aarch64__)
+	int32x4_t v_one = vdupq_n_s32(1);
+	uint32x4_t m08 = vdupq_n_u32(0x08), m10 = vdupq_n_u32(0x10), m20 = vdupq_n_u32(0x20), m40 = vdupq_n_u32(0x40);
+	uint32x4_t c1 = vdupq_n_u32(1), c2 = vdupq_n_u32(2), c3 = vdupq_n_u32(3), c4 = vdupq_n_u32(4);
+	for (; d + 3 <= hi; d += 4) {
+		int32x4_t ho1_l = vld1q_s32(pHo1 + d - 1);
+		int32x4_t e1_l  = vld1q_s32(pE1  + d - 1);
+		uint32x4_t x = vandq_u32(vcltq_s32(ho1_l, e1_l), m08);
+		int32x4_t e1 = vmaxq_s32(ho1_l, e1_l);
+		vst1q_s32(E1 + d, e1);
+
+		int32x4_t ho2_l = vld1q_s32(pHo2 + d - 1);
+		int32x4_t e2_l  = vld1q_s32(pE2  + d - 1);
+		x = vorrq_u32(x, vandq_u32(vcltq_s32(ho2_l, e2_l), m20));
+		int32x4_t e2 = vmaxq_s32(ho2_l, e2_l);
+		vst1q_s32(E2 + d, e2);
+
+		uint32x4_t ze = vbslq_u32(vcgeq_s32(e1, e2), c1, c3);
+		int32x4_t e = vmaxq_s32(e1, e2);
+
+		int32x4_t ho1_r = vld1q_s32(pHo1 + d + 1);
+		int32x4_t f1_r  = vld1q_s32(pF1  + d + 1);
+		x = vorrq_u32(x, vandq_u32(vcltq_s32(ho1_r, f1_r), m10));
+		int32x4_t f1 = vaddq_s32(vmaxq_s32(ho1_r, f1_r), v_one);
+		vst1q_s32(F1 + d, f1);
+
+		int32x4_t ho2_r = vld1q_s32(pHo2 + d + 1);
+		int32x4_t f2_r  = vld1q_s32(pF2  + d + 1);
+		x = vorrq_u32(x, vandq_u32(vcltq_s32(ho2_r, f2_r), m40));
+		int32x4_t f2 = vaddq_s32(vmaxq_s32(ho2_r, f2_r), v_one);
+		vst1q_s32(F2 + d, f2);
+
+		uint32x4_t zf = vbslq_u32(vcgeq_s32(f1, f2), c2, c4);
+		int32x4_t f = vmaxq_s32(f1, f2);
+
+		uint32x4_t z = vbslq_u32(vcgeq_s32(e, f), ze, zf);
+		int32x4_t h = vmaxq_s32(e, f);
+
+		int32x4_t hx1 = vaddq_s32(vld1q_s32(pHx + d), v_one);
+		z = vbicq_u32(z, vcgeq_s32(hx1, h));
+		vst1q_s32(H + d, vmaxq_s32(hx1, h));
+
+		uint32x4_t res = vorrq_u32(x, z);
+		ax[d + 0] = (uint8_t)vgetq_lane_u32(res, 0);
+		ax[d + 1] = (uint8_t)vgetq_lane_u32(res, 1);
+		ax[d + 2] = (uint8_t)vgetq_lane_u32(res, 2);
+		ax[d + 3] = (uint8_t)vgetq_lane_u32(res, 3);
+	}
+#endif
 	PRAGMA_LOOP_VECTORIZE
-	for (d = lo; d <= hi; ++d) {
+	for (; d <= hi; ++d) {
 		int32_t h, f, e;
 		uint8_t x = 0, ze, zf, z;
 		x |= pHo1[d-1] >= pE1[d-1]? 0 : 0x08;

@@ -1,0 +1,94 @@
+name: kd-minigraph CI
+
+on:
+  push:
+    branches:
+      - main
+      - "release/**"
+    tags:
+      - "v*"
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-verify:
+    name: ${{ matrix.arch_label }} (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            arch_label: macos-arm64
+            stock_cflags: "-g -Wall -Wc++-compat -std=c99 -O3"
+          - os: ubuntu-24.04-arm
+            arch_label: linux-arm64
+            stock_cflags: "-g -Wall -Wc++-compat -std=c99 -O3"
+          - os: ubuntu-24.04
+            arch_label: linux-x86_64
+            stock_cflags: "-g -Wall -Wc++-compat -std=c99 -msse4 -O3"
+
+    steps:
+      - name: Checkout repository with full history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install dependencies (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          brew install libdeflate pkg-config
+
+      - name: Install dependencies (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -q -y build-essential zlib1g-dev libdeflate-dev pkg-config python3
+
+      - name: Build stock minigraph v0.21 baseline
+        run: |
+          git worktree add --detach /tmp/stock-minigraph-v0.21 7e3e65c5e55a10e2968f32cef5c04eee9330521b
+          make -C /tmp/stock-minigraph-v0.21 -j4 CFLAGS="${{ matrix.stock_cflags }}" minigraph
+          /tmp/stock-minigraph-v0.21/minigraph --version
+
+      - name: Build kd-minigraph with auto-detected SIMD and libdeflate
+        run: |
+          make clean
+          make -j4 HAVE_LIBDEFLATE=1 kd-minigraph | tee build.log
+          if grep -E "march=native|mcpu=native" build.log; then
+            echo "ERROR: non-portable native CPU flag detected"
+            exit 1
+          fi
+          ./kd-minigraph --version
+          ./kd-minigraph --doctor
+
+      - name: Verify libdeflate linkage (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          otool -L ./kd-minigraph
+          otool -L ./kd-minigraph | grep -i libdeflate
+
+      - name: Verify libdeflate linkage (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          ldd ./kd-minigraph
+          ldd ./kd-minigraph | grep -i libdeflate
+
+      - name: Run differential parity suite (HAVE_LIBDEFLATE=1)
+        run: |
+          python3 tests/ci_kd_minigraph_parity.py \
+            --stock /tmp/stock-minigraph-v0.21/minigraph \
+            --kd-minigraph ./kd-minigraph
+
+      - name: Verify pure zlib fallback build (HAVE_LIBDEFLATE=0)
+        run: |
+          make clean
+          make -j4 HAVE_LIBDEFLATE=0 kd-minigraph
+          ./kd-minigraph --version
+          ./kd-minigraph --doctor
+          python3 tests/ci_kd_minigraph_parity.py \
+            --stock /tmp/stock-minigraph-v0.21/minigraph \
+            --kd-minigraph ./kd-minigraph
